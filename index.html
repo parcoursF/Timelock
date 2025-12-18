@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Gate Score + Blocage 24h</title>
+  <style>
+    :root { color-scheme: light; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 16px; }
+    .card { max-width: 520px; margin: 0 auto; border: 1px solid #ddd; border-radius: 14px; padding: 16px; }
+    h2 { margin: 0 0 10px; }
+    p { margin: 8px 0; }
+    input, button { font-size: 16px; padding: 10px 12px; }
+    input { width: 100%; box-sizing: border-box; margin: 8px 0 12px; }
+    button { cursor: pointer; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .muted { opacity: .75; font-size: 14px; }
+    .ok { font-weight: 600; }
+    .danger { font-weight: 600; }
+    .hidden { display: none; }
+    .badge { display:inline-block; padding: 2px 8px; border-radius: 999px; border:1px solid #ddd; font-size: 12px; }
+  </style>
+</head>
+
+<body>
+  <div class="card" id="app" aria-live="polite"></div>
+
+  <script>
+    // --- Config ---
+    const STORAGE_KEY = "pf_lock_until_ms";     // clé localStorage
+    const LOCK_DURATION_MS = 24 * 60 * 60 * 1000; // 24h
+    const PASS_THRESHOLD = 100;                // >= 100 -> bravo ; < 100 -> lock
+
+    // --- Helpers ---
+    const now = () => Date.now();
+
+    function getLockUntil() {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const n = raw ? Number(raw) : 0;
+      return Number.isFinite(n) ? n : 0;
+    }
+
+    function setLockFor24h() {
+      localStorage.setItem(STORAGE_KEY, String(now() + LOCK_DURATION_MS));
+    }
+
+    function clearLock() {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+
+    function formatRemaining(ms) {
+      const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+      const h = Math.floor(totalSeconds / 3600);
+      const m = Math.floor((totalSeconds % 3600) / 60);
+      const s = totalSeconds % 60;
+      if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
+      if (m > 0) return `${m}m${String(s).padStart(2, "0")}s`;
+      return `${s}s`;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+    }
+
+    // Optional: notify parent (Genially) if you later want to use postMessage
+    function notifyParent(payload) {
+      try {
+        window.parent?.postMessage({ type: "PF_SCORE_GATE", ...payload }, "*");
+      } catch (_) {}
+    }
+
+    // --- UI Render ---
+    const app = document.getElementById("app");
+    let tickInterval = null;
+
+    function renderLocked(lockUntil) {
+      const remaining = lockUntil - now();
+
+      app.innerHTML = `
+        <h2>⛔ Accès bloqué</h2>
+        <p class="danger">Tu es bloqué(e) pendant 24h après un score insuffisant.</p>
+        <p>Temps restant : <span class="badge" id="remain">${escapeHtml(formatRemaining(remaining))}</span></p>
+        <p class="muted">Astuce : si tu vides le stockage du navigateur, le blocage peut sauter (selon les réglages).</p>
+      `;
+
+      // update remaining every second
+      if (tickInterval) clearInterval(tickInterval);
+      tickInterval = setInterval(() => {
+        const lu = getLockUntil();
+        if (now() >= lu) {
+          if (tickInterval) clearInterval(tickInterval);
+          tickInterval = null;
+          render(); // unlocked
+          return;
+        }
+        const el = document.getElementById("remain");
+        if (el) el.textContent = formatRemaining(lu - now());
+      }, 1000);
+    }
+
+    function renderUnlocked() {
+      if (tickInterval) {
+        clearInterval(tickInterval);
+        tickInterval = null;
+      }
+
+      app.innerHTML = `
+        <h2>Entre ton score (%)</h2>
+        <p class="muted">Si le score est < ${PASS_THRESHOLD}, tu seras bloqué(e) 24h. Si le score est ≥ ${PASS_THRESHOLD}, bravo !</p>
+
+        <label for="score"><strong>Score</strong></label>
+        <input id="score" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ex : 92.5" />
+
+        <div class="row">
+          <button id="validate">Valider</button>
+          <button id="reset" type="button">Réinitialiser le blocage</button>
+        </div>
+
+        <p id="msg" class="ok"></p>
+      `;
+
+      document.getElementById("validate").addEventListener("click", () => {
+        const input = document.getElementById("score");
+        const msg = document.getElementById("msg");
+
+        const value = Number(input.value);
+        if (!Number.isFinite(value)) {
+          msg.textContent = "Entre un nombre valide.";
+          return;
+        }
+
+        if (value < PASS_THRESHOLD) {
+          setLockFor24h();
+          msg.textContent = `Échec (${value}%) → blocage 24h activé.`;
+          notifyParent({ status: "FAIL", score: value, lockUntil: getLockUntil() });
+          render(); // show locked screen
+        } else {
+          clearLock();
+          msg.textContent = `🎉 Félicitations (${value}%) !`;
+          notifyParent({ status: "PASS", score: value });
+        }
+      });
+
+      document.getElementById("reset").addEventListener("click", () => {
+        clearLock();
+        const msg = document.getElementById("msg");
+        msg.textContent = "Blocage réinitialisé.";
+        notifyParent({ status: "RESET" });
+      });
+    }
+
+    function render() {
+      const lockUntil = getLockUntil();
+      if (now() < lockUntil) {
+        renderLocked(lockUntil);
+      } else {
+        renderUnlocked();
+      }
+    }
+
+    render();
+  </script>
+</body>
+</html>
